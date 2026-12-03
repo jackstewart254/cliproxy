@@ -143,7 +143,7 @@ func parseClaudeRateLimitResetWithFuzz(headers http.Header, now time.Time, minFu
 		rejectedWindows = append(rejectedWindows, "7d_oi")
 	}
 
-	// 1. Retry-After header (skipped for an overage/Fable-only rejection, which does not describe the credential)
+	// 1. Retry-After header (skipped for an overage/Fable-only rejection, which does not describe the credential's shared windows)
 	if !overageOnlyRejection {
 		if rawRetryAfter := getHeaderCaseInsensitive(headers, "Retry-After"); rawRetryAfter != "" {
 			if !containsString(rejectedWindows, "retry-after") {
@@ -173,8 +173,10 @@ func parseClaudeRateLimitResetWithFuzz(headers http.Header, now time.Time, minFu
 		}
 	}
 
-	// 4. Fable-specific 7-day window reset (only when rejected and not an overage/Fable-only rejection)
-	if status7dOI == "rejected" && !overageOnlyRejection {
+	// 4. Fable-specific 7-day window reset (only when rejected). A Fable-only rejection stays
+	// model-scoped, so this cools only Fable on this credential until its week resets and
+	// Fable traffic moves to the next account instead of retrying this one on a short backoff.
+	if status7dOI == "rejected" {
 		if raw := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-7d_oi-Reset"); raw != "" {
 			if t, ok := parseUnixOrTimestamp(raw); ok && t.After(now) {
 				candidateDeadlines = append(candidateDeadlines, t)
