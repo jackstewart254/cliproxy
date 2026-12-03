@@ -169,7 +169,7 @@ func TestClassifyClaudeUpstreamError_SharedOrAmbiguousRejectionRemainsCredential
 }
 
 func TestClassifyClaudeUpstreamError_FableRetryDuration(t *testing.T) {
-	t.Run("retry-after header is skipped for overage rejection to avoid global cooldown", func(t *testing.T) {
+	t.Run("fable-only rejection cools until 7d_oi reset instead of retry-after", func(t *testing.T) {
 		headers := http.Header{
 			"Anthropic-Ratelimit-Unified-Status":       []string{"rejected"},
 			"Anthropic-Ratelimit-Unified-5h-Status":    []string{"allowed"},
@@ -181,13 +181,10 @@ func TestClassifyClaudeUpstreamError_FableRetryDuration(t *testing.T) {
 
 		err := classifyClaudeUpstreamError(http.StatusTooManyRequests, headers, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Fable usage window rejected."}}`))
 
-		var retry retryAfterProvider
-		if errors.As(err, &retry) && retry != nil && retry.RetryAfter() != nil {
-			t.Fatalf("expected overage Retry-After to yield nil RetryAfter for exponential backoff, got %v", *retry.RetryAfter())
-		}
+		assertFableWeekRetry(t, err)
 	})
 
-	t.Run("7d_oi reset only does not set week-long retry duration", func(t *testing.T) {
+	t.Run("7d_oi reset only sets week-long retry duration", func(t *testing.T) {
 		headers := http.Header{
 			"Anthropic-Ratelimit-Unified-Status":       []string{"rejected"},
 			"Anthropic-Ratelimit-Unified-5h-Status":    []string{"allowed"},
@@ -198,11 +195,21 @@ func TestClassifyClaudeUpstreamError_FableRetryDuration(t *testing.T) {
 
 		err := classifyClaudeUpstreamError(http.StatusTooManyRequests, headers, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Fable usage window rejected."}}`))
 
-		var retry retryAfterProvider
-		if errors.As(err, &retry) && retry != nil && retry.RetryAfter() != nil {
-			t.Fatalf("expected Fable 7d_oi-only reset to yield nil RetryAfter, got %v", *retry.RetryAfter())
-		}
+		assertFableWeekRetry(t, err)
 	})
+}
+
+// assertFableWeekRetry checks a Fable-only 429 stays model-scoped and cools for the 7d_oi week.
+func assertFableWeekRetry(t *testing.T, err error) {
+	t.Helper()
+	var scoped interface{ IsCredentialScoped() bool }
+	if !errors.As(err, &scoped) || scoped.IsCredentialScoped() {
+		t.Fatalf("Fable-only rejection must be model-scoped, got %T", err)
+	}
+	var retry retryAfterProvider
+	if !errors.As(err, &retry) || retry.RetryAfter() == nil || *retry.RetryAfter() < 7*24*time.Hour-time.Minute {
+		t.Fatalf("expected ~7d RetryAfter from 7d_oi reset, got %v", err)
+	}
 }
 
 func TestClaudeExecutor_AuthManager_FableOnlyRejectionDoesNotBlockOpus(t *testing.T) {
@@ -268,7 +275,7 @@ func TestClaudeExecutor_AuthManager_FableOnlyRejectionDoesNotBlockOpus(t *testin
 		t.Fatalf("Fable upstream attempts = %d, want 1", got)
 	}
 
-	// Verify that Fable model state cooldown is driven by Retry-After (~120s) and not 7 days.
+	// Fable cools on this credential until its 7d_oi week resets, so Fable traffic moves to the next account.
 	updatedAuth, ok := manager.GetByID(auth.ID)
 	if !ok || updatedAuth == nil {
 		t.Fatal("auth not found")
@@ -277,8 +284,8 @@ func TestClaudeExecutor_AuthManager_FableOnlyRejectionDoesNotBlockOpus(t *testin
 	if fableState == nil {
 		t.Fatal("fable model state not found")
 	}
-	if fableState.Quota.NextRecoverAt.After(time.Now().Add(5 * time.Minute)) {
-		t.Fatalf("fable model state cooldown too long: NextRecoverAt = %v (want ~120s, not 7 days)", fableState.Quota.NextRecoverAt)
+	if fableState.Quota.NextRecoverAt.Before(time.Now().Add(7*24*time.Hour - time.Minute)) {
+		t.Fatalf("fable model state cooldown too short: NextRecoverAt = %v (want the 7d_oi reset)", fableState.Quota.NextRecoverAt)
 	}
 
 	payloadOpus := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":[{"type":"text","text":"test"}]}]}`)
@@ -894,8 +901,8 @@ func TestClaudeExecutor_AuthManager_FableCapWithoutFiveHourHeadersDoesNotBlockOp
 	if fableState == nil {
 		t.Fatal("fable model state not found")
 	}
-	if fableState.Quota.NextRecoverAt.After(time.Now().Add(5 * time.Minute)) {
-		t.Fatalf("fable model state cooldown too long: NextRecoverAt = %v (want ~120s, not 7 days)", fableState.Quota.NextRecoverAt)
+	if fableState.Quota.NextRecoverAt.Before(time.Unix(reset, 0).Add(-time.Minute)) {
+		t.Fatalf("fable model state cooldown too short: NextRecoverAt = %v (want the 7d_oi reset)", fableState.Quota.NextRecoverAt)
 	}
 
 	payloadOpus := []byte(`{"model":"claude-opus-5","messages":[{"role":"user","content":[{"type":"text","text":"test"}]}]}`)
@@ -908,5 +915,61 @@ func TestClaudeExecutor_AuthManager_FableCapWithoutFiveHourHeadersDoesNotBlockOp
 	}
 	if got := opusAttempts.Load(); got != 1 {
 		t.Fatalf("Opus upstream attempts = %d, want 1", got)
+	}
+}
+
+// TestClaudeExecutor_AuthManager_FableLimitMovesToNextAccount covers two subscriptions:
+// once account A's Fable week is spent, every Fable request goes to account B
+// instead of returning to A on a short backoff.
+func TestClaudeExecutor_AuthManager_FableLimitMovesToNextAccount(t *testing.T) {
+	reset := time.Now().Add(7 * 24 * time.Hour).Unix()
+	var spentAttempts, freshAttempts atomic.Int32
+	spent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		spentAttempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Anthropic-Ratelimit-Unified-Status", "rejected")
+		w.Header().Set("Anthropic-Ratelimit-Unified-5h-Status", "allowed")
+		w.Header().Set("Anthropic-Ratelimit-Unified-7d-Status", "allowed")
+		w.Header().Set("Anthropic-Ratelimit-Unified-7d_oi-Status", "rejected")
+		w.Header().Set("Anthropic-Ratelimit-Unified-7d_oi-Reset", strconv.FormatInt(reset, 10))
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"Fable usage window rejected."}}`))
+	}))
+	defer spent.Close()
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		freshAttempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg-ok","type":"message","model":"claude-fable-5","role":"assistant","content":[{"type":"text","text":"ok"}]}`))
+	}))
+	defer fresh.Close()
+
+	manager := cliproxyauth.NewManager(nil, &cliproxyauth.FillFirstSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	manager.RegisterExecutor(NewClaudeExecutor(&config.Config{}))
+	reg := registry.GetGlobalRegistry()
+	prefix := uuid.NewString()
+	for _, a := range []struct{ id, url string }{{prefix + "-a-spent", spent.URL}, {prefix + "-b-fresh", fresh.URL}} {
+		auth := &cliproxyauth.Auth{ID: a.id, Provider: "claude", Attributes: map[string]string{"api_key": "sanitized-test-key", "base_url": a.url}}
+		reg.RegisterClient(auth.ID, "claude", []*registry.ModelInfo{{ID: "claude-fable-5"}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("register auth: %v", err)
+		}
+	}
+
+	payload := []byte(`{"model":"claude-fable-5","messages":[{"role":"user","content":[{"type":"text","text":"test"}]}]}`)
+	for i := 0; i < 3; i++ {
+		_, _ = manager.Execute(context.Background(), []string{"claude"}, cliproxyexecutor.Request{Model: "claude-fable-5", Payload: payload},
+			cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude})
+	}
+	if got := spentAttempts.Load(); got != 1 {
+		t.Fatalf("spent account Fable attempts = %d, want 1 (it should cool until the 7d_oi reset)", got)
+	}
+	if got := freshAttempts.Load(); got < 2 {
+		t.Fatalf("fresh account Fable attempts = %d, want at least 2", got)
+	}
+	spentAuth, _ := manager.GetByID(prefix + "-a-spent")
+	if state := spentAuth.ModelStates["claude-fable-5"]; state == nil || state.Quota.NextRecoverAt.Before(time.Now().Add(7*24*time.Hour-time.Minute)) {
+		t.Fatalf("spent account Fable cooldown should last until the 7d_oi reset, got %+v", state)
 	}
 }
